@@ -1,9 +1,11 @@
 /*
- * body: 首振り（サーボ2軸）のアイドルモーション。
- * Feetech SCS バスサーボ (UART1, 1Mbps, TX=GPIO6/RX=GPIO7)、
- * 電源はベース部 PY32 I/O エキスパンダ (I2C 0x6F) の pin0。
+ * body: 首振り（サーボ2軸）のモーションエンジン。
+ * Feetech SCS バスサーボ (UART1, 1Mbps, TX=GPIO6/RX=GPIO7)、電源は PY32 pin0。
+ * 20Hzのイージング制御でなめらかに動き、かわいいモーションのレパートリーを持つ。
  */
 #pragma once
+
+#include <stdbool.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -12,6 +14,13 @@ extern "C" {
 #include "esp_err.h"
 
 esp_err_t body_start(void);
+
+/* メニューから動きのオン/オフを切り替える */
+void body_set_motion_enabled(bool enabled);
+bool body_get_motion_enabled(void);
+
+/* tracker から: カメラ中心からの顔のズレ (-1..1)。受けている間は顔の方を向く */
+void body_face_hint(float dx, float dy);
 
 #ifdef __cplusplus
 }
