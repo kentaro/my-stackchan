@@ -12,6 +12,10 @@ extern "C" {
 
 esp_err_t tracker_start(void);
 
+/* デバッグ用: 0=停止, 1=動作中(顔なし), 2=顔を発見(直近1秒以内) */
+int tracker_get_state(void);
+float tracker_get_dx(void);
+
 #ifdef __cplusplus
 }
 #endif

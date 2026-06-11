@@ -25,6 +25,22 @@ static const char *TAG = "tracker";
 
 static int s_fd = -1;
 static void *s_bufs[CAM_BUFS];
+static volatile int s_running;
+static volatile TickType_t s_face_tick;
+static volatile float s_last_dx;
+
+extern "C" int tracker_get_state(void)
+{
+    if (!s_running) {
+        return 0;
+    }
+    return (xTaskGetTickCount() - s_face_tick < pdMS_TO_TICKS(1000)) ? 2 : 1;
+}
+
+extern "C" float tracker_get_dx(void)
+{
+    return s_last_dx;
+}
 
 static esp_err_t camera_open(void)
 {
@@ -86,7 +102,7 @@ static void tracker_task(void *arg)
             .data = s_bufs[buf.index],
             .width = CAM_W,
             .height = CAM_H,
-            .pix_type = dl::image::DL_IMAGE_PIX_TYPE_RGB565LE,
+            .pix_type = dl::image::DL_IMAGE_PIX_TYPE_RGB565BE,
         };
         auto &results = detect->run(img);
 
@@ -106,6 +122,8 @@ static void tracker_task(void *arg)
             float dx = (cx - CAM_W / 2.0f) / (CAM_W / 2.0f);   /* -1..1 */
             float dy = (cy - CAM_H / 2.0f) / (CAM_H / 2.0f);
             body_face_hint(dx, dy);
+            s_face_tick = xTaskGetTickCount();
+            s_last_dx = dx;
             ESP_LOGD(TAG, "face at (%.0f, %.0f) dx=%.2f dy=%.2f", cx, cy, dx, dy);
         }
 
@@ -120,6 +138,7 @@ extern "C" esp_err_t tracker_start(void)
     BaseType_t ok = xTaskCreatePinnedToCore(tracker_task, "tracker", 8192, NULL, 3, NULL, 1);
     ESP_RETURN_ON_FALSE(ok == pdPASS, ESP_FAIL, TAG, "tracker task failed");
 
+    s_running = 1;
     ESP_LOGI(TAG, "tracker running");
     return ESP_OK;
 }

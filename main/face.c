@@ -22,6 +22,7 @@
 #include "uac_mic.h"
 #include "body.h"
 #include "led.h"
+#include "tracker.h"
 
 static const char *TAG = "face";
 
@@ -520,6 +521,17 @@ static void face_task(void *arg)
 
         /* ---- 描画 ---- */
         draw_face();
+
+        /* 追従デバッグ表示: 左上の点 (灰=停止 青=顔なし 緑=顔発見) + ズレ方向バー */
+        int ts = tracker_get_state();
+        uint16_t dot = (ts == 0) ? COL_GRAY : (ts == 1) ? col(0x4A, 0x90, 0xD8) : col(0x3A, 0xC0, 0x5A);
+        fill_circle(12, 12, 6, dot);
+        if (ts == 2) {
+            int mark = 12 + (int)(tracker_get_dx() * 20.0f);
+            fill_rect(12 - 20, 22, 40, 2, COL_GRAY);
+            fill_rect(mark - 2, 20, 4, 6, COL_EYE);
+        }
+
         if (s_menu_open) {
             draw_menu();
         }
