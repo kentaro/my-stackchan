@@ -63,7 +63,11 @@ typedef enum {
     EXPR_PUKU,      /* >＜ */
 } expr_t;
 
-static uint16_t *s_fb;
+/* ダブルバッファ: 転送中のバッファに描き込まないことでティアリングを防ぐ。
+ * フレーム間隔(33ms)が1回の転送(約31ms)より長いので、同じバッファに戻るのは2フレーム後=安全 */
+static uint16_t *s_fbs[2];
+static uint16_t *s_fb;      /* いま描いている方 */
+static int s_fb_idx;
 static esp_lcd_panel_handle_t s_panel;
 static esp_lcd_touch_handle_t s_touch;
 
@@ -536,6 +540,8 @@ static void face_task(void *arg)
             draw_menu();
         }
         esp_lcd_panel_draw_bitmap(s_panel, 0, 0, W, H, s_fb);
+        s_fb_idx ^= 1;
+        s_fb = s_fbs[s_fb_idx];
 
         vTaskDelay(pdMS_TO_TICKS(FRAME_MS));
     }
@@ -543,8 +549,11 @@ static void face_task(void *arg)
 
 esp_err_t face_start(void)
 {
-    s_fb = heap_caps_malloc(W * H * sizeof(uint16_t), MALLOC_CAP_SPIRAM);
-    ESP_RETURN_ON_FALSE(s_fb, ESP_ERR_NO_MEM, TAG, "framebuffer alloc failed");
+    for (int i = 0; i < 2; i++) {
+        s_fbs[i] = heap_caps_malloc(W * H * sizeof(uint16_t), MALLOC_CAP_SPIRAM);
+        ESP_RETURN_ON_FALSE(s_fbs[i], ESP_ERR_NO_MEM, TAG, "framebuffer alloc failed");
+    }
+    s_fb = s_fbs[0];
 
     const bsp_display_config_t disp_cfg = {
         .max_transfer_sz = W * H * sizeof(uint16_t),
