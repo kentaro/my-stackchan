@@ -93,12 +93,24 @@ static inline int deg_to_raw(int zero, float deg)
     return zero + (int)(deg * 10.0f * 16.0f / 50.0f);
 }
 
+/* 自分のサーボ動作音を「話しかけられた」と誤認しないよう、動作中+αはマイク判定を止める */
+static TickType_t s_listen_block;
+
+static void note_moving(uint16_t time_ms)
+{
+    TickType_t until = xTaskGetTickCount() + pdMS_TO_TICKS(time_ms + 500);
+    if (until > s_listen_block) {
+        s_listen_block = until;
+    }
+}
+
 static void move_yaw(float deg, uint16_t time_ms)
 {
     int raw = deg_to_raw(YAW_ZERO, deg);
     if (raw < 0) { raw = 0; }
     if (raw > 1000) { raw = 1000; }
     s_scs.WritePos(YAW_ID, raw, time_ms, 0);
+    note_moving(time_ms);
 }
 
 static void move_pitch_raw(int raw, uint16_t time_ms)
@@ -106,6 +118,7 @@ static void move_pitch_raw(int raw, uint16_t time_ms)
     if (raw < PITCH_RAW_MIN) { raw = PITCH_RAW_MIN; }
     if (raw > PITCH_RAW_MAX) { raw = PITCH_RAW_MAX; }
     s_scs.WritePos(PITCH_ID, raw, time_ms, 0);
+    note_moving(time_ms);
 }
 
 static void body_task(void *arg)
@@ -119,47 +132,53 @@ static void body_task(void *arg)
     move_yaw(0, 800);
     move_pitch_raw(pitch_raw, 800);
 
+    bool was_speaking = false;
+    TickType_t nod_cooldown = 0;
+
     while (true) {
         TickType_t now = xTaskGetTickCount();
         float level = uac_mic_get_level();
 
-        if (level > 0.03f) {
+        /* 自分のサーボ動作中はマイク判定を止める（動作音の自己ループ防止） */
+        if (level > 0.03f && now >= s_listen_block) {
             speak_hold = 2.0f;  /* 喋りかけられている */
         } else if (speak_hold > 0) {
             speak_hold -= 0.1f;
         }
+        bool speaking = speak_hold > 0;
 
-        if (now >= next_move) {
-            if (speak_hold > 0) {
-                /* 話し中: 正面を向いて、たまに小さくうなずく */
-                if (yaw != 0) {
-                    yaw = 0;
-                    move_yaw(0, 500);
-                } else if (esp_random() % 2 == 0) {
-                    /* こくこく2回うなずく */
-                    for (int i = 0; i < 2; i++) {
-                        move_pitch_raw(pitch_raw - 45, 250);
-                        vTaskDelay(pdMS_TO_TICKS(280));
-                        move_pitch_raw(pitch_raw, 280);
-                        vTaskDelay(pdMS_TO_TICKS(300));
-                    }
-                }
-                next_move = now + pdMS_TO_TICKS(900 + esp_random() % 800);
-            } else {
-                /* アイドル: ゆっくりキョロキョロ */
-                uint32_t roll = esp_random() % 100;
-                if (roll < 55) {
-                    yaw = ((esp_random() % 2) ? 1 : -1) * (15.0f + (float)(esp_random() % 30));
-                    move_yaw(yaw, 900 + esp_random() % 600);
-                } else if (roll < 75) {
-                    yaw = 0;
-                    move_yaw(0, 900);
-                } else {
-                    pitch_raw = PITCH_RAW_MIN + 20 + esp_random() % (PITCH_RAW_MAX - PITCH_RAW_MIN - 40);
-                    move_pitch_raw(pitch_raw, 800);
-                }
-                next_move = now + pdMS_TO_TICKS(2500 + esp_random() % 4500);
+        if (speaking && !was_speaking && now >= nod_cooldown) {
+            /* 話しかけられた瞬間に一度だけ: 正面を向いてこくこく */
+            if (yaw != 0) {
+                yaw = 0;
+                move_yaw(0, 400);
+                vTaskDelay(pdMS_TO_TICKS(450));
             }
+            for (int i = 0; i < 2; i++) {
+                move_pitch_raw(pitch_raw - 45, 250);
+                vTaskDelay(pdMS_TO_TICKS(280));
+                move_pitch_raw(pitch_raw, 280);
+                vTaskDelay(pdMS_TO_TICKS(300));
+            }
+            nod_cooldown = xTaskGetTickCount() + pdMS_TO_TICKS(5000);
+            next_move = nod_cooldown;  /* うなずき直後はしばらく静かに聞く */
+        }
+        was_speaking = speaking;
+
+        /* アイドル: 静かなときだけゆっくりキョロキョロ */
+        if (!speaking && now >= next_move) {
+            uint32_t roll = esp_random() % 100;
+            if (roll < 55) {
+                yaw = ((esp_random() % 2) ? 1 : -1) * (15.0f + (float)(esp_random() % 30));
+                move_yaw(yaw, 900 + esp_random() % 600);
+            } else if (roll < 75) {
+                yaw = 0;
+                move_yaw(0, 900);
+            } else {
+                pitch_raw = PITCH_RAW_MIN + 20 + esp_random() % (PITCH_RAW_MAX - PITCH_RAW_MIN - 40);
+                move_pitch_raw(pitch_raw, 800);
+            }
+            next_move = now + pdMS_TO_TICKS(2500 + esp_random() % 4500);
         }
 
         vTaskDelay(pdMS_TO_TICKS(100));
