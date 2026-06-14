@@ -21,6 +21,9 @@ void uac_mic_set_on_mute_changed(void (*cb)(bool muted));
 /* いまマイクに流れている音の平滑化レベル (0.0-1.0)。表情の音反応用 */
 float uac_mic_get_level(void);
 
+/* ホスト(Mac)がマイクとして録音中か。録音中はサーボ音を入れないため身体を止める */
+bool uac_mic_host_active(void);
+
 #ifdef __cplusplus
 }
 #endif

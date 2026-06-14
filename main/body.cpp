@@ -24,15 +24,25 @@ static const char *TAG = "body";
 #define PITCH_MAX        760
 #define PITCH_MID        ((PITCH_MIN + PITCH_MAX) / 2)
 
-#define TICK_MS          50    /* 20Hz 制御ループ */
-
 static SCSCL s_scs;
 static volatile bool s_motion_enabled = true;
 
-/* イージング制御の現在値/目標値 (raw) */
-static float s_yaw_cur = YAW_ZERO, s_yaw_tgt = YAW_ZERO;
-static float s_pitch_cur = PITCH_MID, s_pitch_tgt = PITCH_MID;
-static float s_alpha = 0.15f;  /* 1tickあたりの追従率 */
+/* 現在位置 (raw) */
+static float s_yaw_cur = YAW_ZERO;
+static float s_pitch_cur = PITCH_MID;
+
+/* トルク状態。静止中は解放してハンチング(微振動=ガタガタ)と電気ノイズ(マイク誤検知)を止める */
+static bool s_torque_on = false;
+
+static void torque_set(bool on)
+{
+    if (on == s_torque_on) {
+        return;
+    }
+    s_scs.EnableTorque(YAW_ID, on ? 1 : 0);
+    s_scs.EnableTorque(PITCH_ID, on ? 1 : 0);
+    s_torque_on = on;
+}
 
 /* 自分のサーボ動作音を「話しかけられた」と誤認しないためのマイク判定ブロック */
 static TickType_t s_listen_block;
@@ -45,6 +55,18 @@ static TickType_t s_listen_block;
 #define TRACK_DEADZONE    0.12f
 static volatile float s_hint_dx, s_hint_dy;
 static volatile TickType_t s_hint_tick;
+static volatile uint8_t s_debug;  /* bit0=発話中 bit1=listen_block中 bit2=was_speaking */
+
+extern "C" uint8_t body_get_debug(void)
+{
+    return s_debug;
+}
+
+/* サーボが動作中(+その動作音が残る間)か。発話の誤検知を防ぐため face/level 側で参照する */
+extern "C" bool body_servo_active(void)
+{
+    return xTaskGetTickCount() < s_listen_block;
+}
 
 extern "C" void body_face_hint(float dx, float dy)
 {
@@ -69,49 +91,31 @@ struct Key {
     int hold_ms;
 };
 
-static void engine_tick(void)
+/* 1キーフレームを再生。サーボ内蔵の補間(WritePosのtime引数)で滑らかに動かす。
+ * ソフトで小刻みに送ると却ってガタつくので、目標を1回送って移動時間だけ待つ。 */
+static void move_to(float yaw_deg, int pitch_raw, int duration_ms)
 {
-    float dy = s_yaw_tgt - s_yaw_cur;
-    float dp = s_pitch_tgt - s_pitch_cur;
-    if (fabsf(dy) < 0.5f && fabsf(dp) < 0.5f) {
-        return;
-    }
-    s_yaw_cur += dy * s_alpha;
-    s_pitch_cur += dp * s_alpha;
+    float yraw = yaw_deg_to_raw(yaw_deg);
+    if (pitch_raw < PITCH_MIN) { pitch_raw = PITCH_MIN; }
+    if (pitch_raw > PITCH_MAX) { pitch_raw = PITCH_MAX; }
 
-    float pc = s_pitch_cur;
-    if (pc < PITCH_MIN) { pc = PITCH_MIN; }
-    if (pc > PITCH_MAX) { pc = PITCH_MAX; }
+    torque_set(true);
+    s_scs.WritePos(YAW_ID, (u16)lrintf(yraw), duration_ms, 0);
+    s_scs.WritePos(PITCH_ID, (u16)pitch_raw, duration_ms, 0);
+    s_yaw_cur = yraw;
+    s_pitch_cur = (float)pitch_raw;
 
-    s_scs.WritePos(YAW_ID, (u16)lrintf(s_yaw_cur), 0, 0);
-    s_scs.WritePos(PITCH_ID, (u16)lrintf(pc), 0, 0);
-
-    TickType_t until = xTaskGetTickCount() + pdMS_TO_TICKS(600);
+    TickType_t until = xTaskGetTickCount() + pdMS_TO_TICKS(duration_ms + 500);
     if (until > s_listen_block) {
         s_listen_block = until;
     }
+    vTaskDelay(pdMS_TO_TICKS(duration_ms));
 }
 
-static bool settled(void)
-{
-    return fabsf(s_yaw_tgt - s_yaw_cur) < 3.0f && fabsf(s_pitch_tgt - s_pitch_cur) < 3.0f;
-}
-
-/* キーフレーム列をなめらかに再生する */
 static void play(const Key *keys, int n)
 {
     for (int i = 0; i < n; i++) {
-        s_yaw_tgt = yaw_deg_to_raw(keys[i].yaw_deg);
-        s_pitch_tgt = (float)keys[i].pitch_raw;
-        /* duration_ms で目標の約95%に届く追従率 */
-        float ticks = (float)keys[i].duration_ms / TICK_MS;
-        s_alpha = 1.0f - powf(0.05f, 1.0f / fmaxf(ticks, 1.0f));
-
-        TickType_t deadline = xTaskGetTickCount() + pdMS_TO_TICKS(keys[i].duration_ms + 400);
-        while (!settled() && xTaskGetTickCount() < deadline) {
-            engine_tick();
-            vTaskDelay(pdMS_TO_TICKS(TICK_MS));
-        }
+        move_to(keys[i].yaw_deg, keys[i].pitch_raw, keys[i].duration_ms);
         if (keys[i].hold_ms > 0) {
             vTaskDelay(pdMS_TO_TICKS(keys[i].hold_ms));
         }
@@ -220,22 +224,44 @@ static void body_task(void *arg)
         }
 
         float level = uac_mic_get_level();
-        if (level > 0.03f && now >= s_listen_block) {
-            speak_hold = 2.0f;
+        /* listen_block(自分の動作音の除外)は「発話開始の判定」だけに効かせる。
+         * 既に発話中なら声が続く限り維持し、相槌は本物の沈黙で打つ */
+        if (level > 0.03f && (speak_hold > 0 || now >= s_listen_block)) {
+            speak_hold = 0.8f;  /* 発話終了から約0.8秒で「切れ目」と判定 */
         } else if (speak_hold > 0) {
             speak_hold -= 0.1f;
         }
         bool speaking = speak_hold > 0;
+        s_debug = (speaking ? 1 : 0) | ((now < s_listen_block) ? 2 : 0) | (was_speaking ? 4 : 0);
 
-        if (speaking && !was_speaking && now >= nod_cooldown) {
-            /* 話しかけられた瞬間に一度だけ: 正面を向いてこくこく */
-            const Key front[] = {{ 0, PITCH_MID, 450, 100 }};
+        /* 喋っている間はサーボを止めて聞く（動作音が録音に乗るため）。
+         * ただし話し始めの瞬間だけ「はっ」と小さく顔を上げて聞く姿勢を取る */
+        if (speaking) {
+            if (!was_speaking) {
+                float cur_yaw_deg = (s_yaw_cur - YAW_ZERO) * 50.0f / 160.0f;
+                const Key perk[] = {{ cur_yaw_deg, PITCH_MID + 30, 300, 0 }};
+                play(perk, 1);
+            }
+            was_speaking = true;
+            vTaskDelay(pdMS_TO_TICKS(100));
+            continue;
+        }
+        if (was_speaking && now >= nod_cooldown) {
+            /* 発話の切れ目に相槌。単調にならないよう動きをランダムに */
+            const Key front[] = {{ 0, PITCH_MID, 400, 60 }};
             play(front, 1);
-            motion_nod();
-            nod_cooldown = xTaskGetTickCount() + pdMS_TO_TICKS(5000);
+            uint32_t roll = esp_random() % 100;
+            if (roll < 60) {
+                motion_nod();
+            } else if (roll < 85) {
+                motion_tilt();
+            } else {
+                motion_wiggle();
+            }
+            nod_cooldown = xTaskGetTickCount() + pdMS_TO_TICKS(2500);
             next_move = nod_cooldown;
         }
-        was_speaking = speaking;
+        was_speaking = false;
 
         /* 顔が見えていればそちらを向く（アイドルより優先） */
         if (now - s_hint_tick < pdMS_TO_TICKS(1500)) {
@@ -263,22 +289,22 @@ static void body_task(void *arg)
 
         if (!speaking && now >= next_move) {
             uint32_t roll = esp_random() % 100;
-            if (roll < 30) {
+            if (roll < 34) {
                 motion_look(((esp_random() % 2) ? 1.0f : -1.0f) * (15.0f + (float)(esp_random() % 30)));
-            } else if (roll < 45) {
+            } else if (roll < 52) {
                 motion_look(0);
-            } else if (roll < 60) {
+            } else if (roll < 70) {
                 motion_tilt();
-            } else if (roll < 72) {
+            } else if (roll < 85) {
                 motion_glance();
-            } else if (roll < 84) {
-                motion_wiggle();
-            } else if (roll < 93) {
-                motion_stretch();
             } else {
-                motion_dance();
+                motion_stretch();
             }
-            next_move = xTaskGetTickCount() + pdMS_TO_TICKS(2800 + esp_random() % 5000);
+            next_move = xTaskGetTickCount() + pdMS_TO_TICKS(3000 + esp_random() % 5000);
+        } else if (!speaking && now < next_move) {
+            /* アイドル待機中はトルクを抜く: 保持時のハンチング(ガタガタ)と
+             * 電気ノイズ(マイク誤検知)を止める。次の move_to で自動的に再投入。 */
+            torque_set(false);
         }
 
         vTaskDelay(pdMS_TO_TICKS(100));

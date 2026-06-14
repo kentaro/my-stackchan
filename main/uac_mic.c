@@ -28,6 +28,12 @@ static bool s_muted;
 static void (*s_on_mute_changed)(bool muted);
 static volatile float s_level;  /* 0.0-1.0 の平滑化済み入力レベル（表情の音反応用） */
 static volatile TickType_t s_level_tick;
+static volatile TickType_t s_host_tick;  /* ホストが最後に音声を読んだ時刻 */
+
+bool uac_mic_host_active(void)
+{
+    return xTaskGetTickCount() - s_host_tick < pdMS_TO_TICKS(1000);
+}
 
 static const esp_afe_sr_iface_t *s_afe_iface;
 static esp_afe_sr_data_t *s_afe;
@@ -86,6 +92,9 @@ static void afe_fetch_task(void *arg)
     while (true) {
         afe_fetch_result_t *res = s_afe_iface->fetch(s_afe);
         if (!res || res->data_size <= 0) {
+            /* 失敗時はディレイを入れる。入れないとこのコアを100%占有して
+             * 他タスク(カメラ追従など)を餓死させる */
+            vTaskDelay(pdMS_TO_TICKS(10));
             continue;
         }
 
@@ -113,6 +122,7 @@ static void afe_fetch_task(void *arg)
 
 static esp_err_t uac_input_cb(uint8_t *buf, size_t len, size_t *bytes_read, void *arg)
 {
+    s_host_tick = xTaskGetTickCount();
     size_t total = 0;
     TickType_t timeout = pdMS_TO_TICKS(20);
     while (total < len) {
@@ -159,7 +169,8 @@ esp_err_t uac_mic_start(void)
     ESP_RETURN_ON_FALSE(s_mic, ESP_FAIL, TAG, "microphone init failed");
     ESP_RETURN_ON_ERROR(esp_codec_dev_set_in_gain(s_mic, MIC_GAIN_DEFAULT_DB), TAG, "set gain failed");
 
-    /* AFE: デュアルマイク(MM) 16kHz, BSS(SE)+NS(WebRTC)+AGC, VCモード */
+    /* AFE: デュアルマイク(MM) 16kHz, BSS(SE)+NS(WebRTC)+AGC, VCモード。
+     * NSはモデル不要のWebRTC（NSNET2はモデルパーティション依存で不安定だったため不採用） */
     afe_config_t *cfg = afe_config_init("MM", NULL, AFE_TYPE_VC, AFE_MODE_HIGH_PERF);
     ESP_RETURN_ON_FALSE(cfg, ESP_FAIL, TAG, "afe config failed");
     cfg->aec_init = false;

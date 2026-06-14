@@ -11,6 +11,7 @@
 #include "esp_random.h"
 #include "esp_heap_caps.h"
 #include "esp_lcd_panel_ops.h"
+#include "esp_lcd_panel_io.h"
 #include "esp_lcd_touch.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
@@ -65,6 +66,15 @@ typedef enum {
 
 /* ダブルバッファ: 転送中のバッファに描き込まないことでティアリングを防ぐ。
  * フレーム間隔(33ms)が1回の転送(約31ms)より長いので、同じバッファに戻るのは2フレーム後=安全 */
+static SemaphoreHandle_t s_trans_done;  /* DMA転送完了の通知 */
+
+static bool on_color_trans_done(esp_lcd_panel_io_handle_t io, esp_lcd_panel_io_event_data_t *e, void *ctx)
+{
+    BaseType_t hp = pdFALSE;
+    xSemaphoreGiveFromISR(s_trans_done, &hp);
+    return hp == pdTRUE;
+}
+
 static uint16_t *s_fbs[2];
 static uint16_t *s_fb;      /* いま描いている方 */
 static int s_fb_idx;
@@ -77,6 +87,10 @@ static float s_gaze_x, s_gaze_target;
 static float s_eye_open = 1.0f;
 static float s_attention;
 static float s_breath;
+static float s_oy_extra;   /* 画面うなずき(相槌)アニメの上下オフセット */
+static float s_aizuchi;    /* 1.0->0 で相槌アニメ進行 */
+static float s_listen;     /* 傾聴状態 0..1 (話しかけられている間は1に張り付く) */
+static volatile bool s_speaking_dbg;  /* デバッグ点用: いま発話検出中か */
 static bool s_menu_open;
 static TickType_t s_menu_timeout;
 
@@ -206,19 +220,19 @@ static void draw_open_eye(int cx, int cy, float open, float widen, int gaze)
 static void draw_face(void)
 {
     bool muted = uac_mic_is_muted();
-    int oy = (int)s_breath;
+    int oy = (int)(s_breath + s_oy_extra);
     int gaze = (int)(s_gaze_x * 14.0f);
     expr_t ex = muted ? EXPR_NORMAL : s_expr;
 
     fill_rect(0, 0, W, H, COL_BG);
 
-    /* ほっぺ (ハート目とにっこりのときは濃いめに照れる) */
-    int blush_r = (ex == EXPR_HEART || ex == EXPR_HAPPY) ? 20 : 16;
+    /* ほっぺ (ハート目・にっこり・傾聴中は大きめ) */
+    int blush_r = (ex == EXPR_HEART || ex == EXPR_HAPPY) ? 20 : (s_listen > 0.4f ? 18 : 16);
     fill_circle(62, 158 + oy, blush_r, COL_BLUSH);
     fill_circle(258, 158 + oy, blush_r, COL_BLUSH);
 
     float open = muted ? 0.0f : s_eye_open;
-    float widen = 1.0f + fminf(s_attention, 1.0f) * 0.18f;
+    float widen = 1.0f + fmaxf(fminf(s_attention, 1.0f), s_listen) * 0.5f;  /* 聞いてるときは大きく見開く */
 
     /* 目 */
     if (muted) {
@@ -274,6 +288,17 @@ static void draw_face(void)
         default:
             draw_open_eye(110, 105 + oy, open, widen, gaze);
             draw_open_eye(210, 105 + oy, open, widen, gaze);
+            if (s_listen > 0.25f && open > 0.5f) {
+                /* 傾聴モード: まゆ毛がくいっと上がる + 目がうるうる(ハイライト追加) */
+                int lift = (int)(12.0f * s_listen);
+                stroke_arc(110 + gaze, 82 + oy - lift, 30, 222, 318, 5, COL_EYE);
+                stroke_arc(210 + gaze, 82 + oy - lift, 30, 222, 318, 5, COL_EYE);
+                /* うるうる: 大きいハイライト + サブの小ハイライトでキラッと */
+                fill_circle(120 + gaze, 114 + oy, 8, COL_WHITE);
+                fill_circle(220 + gaze, 114 + oy, 8, COL_WHITE);
+                fill_circle(102 + gaze, 98 + oy, 4, COL_WHITE);
+                fill_circle(202 + gaze, 98 + oy, 4, COL_WHITE);
+            }
             break;
         }
     }
@@ -301,7 +326,12 @@ static void draw_face(void)
             stroke_arc(160, 136 + oy, 36, 32, 148, 5, COL_MOUTH);
             break;
         default:
-            stroke_arc(160, 140 + oy, 32, 35, 145, 4, COL_MOUTH);
+            if (s_listen > 0.4f) {
+                /* 聞き入ってる「ほー」の口 */
+                fill_ellipse(160, 156 + oy, 9, 7 + (int)(5.0f * s_listen), COL_MOUTH);
+            } else {
+                stroke_arc(160, 140 + oy, 32, 35, 145, 4, COL_MOUTH);
+            }
             break;
         }
     }
@@ -417,14 +447,73 @@ static void on_mute_changed(bool muted)
     (void)muted;
 }
 
+/* タッチは描画(33ms)とは別に10msで速くポーリングし、軽いタップを取りこぼさない。
+ * タップ=即ミュート / 700ms長押し=メニュー / メニュー上のタップ=ボタン操作。 */
+static void touch_task(void *arg)
+{
+    TickType_t press_start = 0;
+    bool held = false;
+    bool press_consumed = false;
+    bool mute_pending = false;
+    int release_frames = 0;
+    uint16_t last_x = 0, last_y = 0;
+
+    while (true) {
+        TickType_t now = xTaskGetTickCount();
+
+        esp_lcd_touch_read_data(s_touch);
+        uint16_t x, y;
+        uint8_t cnt = 0;
+        bool touched = esp_lcd_touch_get_coordinates(s_touch, &x, &y, NULL, &cnt, 1) && cnt > 0;
+        if (touched) {
+            last_x = x;
+            last_y = y;
+            release_frames = 0;
+        } else {
+            release_frames++;
+        }
+
+        if (touched && !held) {
+            /* 押下開始: メニュー外なら即ミュート。700ms以上続いたら長押し=メニューで取り消す */
+            held = true;
+            press_start = now;
+            press_consumed = false;
+            mute_pending = false;
+            if (!s_menu_open) {
+                uac_mic_set_mute(!uac_mic_is_muted());
+                mute_pending = true;
+            }
+        } else if (held && release_frames >= 5) {  /* 約50ms指なしで離したと確定 */
+            if (!press_consumed && s_menu_open && !mute_pending) {
+                menu_tap(last_x, last_y);
+            }
+            held = false;
+            mute_pending = false;
+        }
+
+        if (held && !press_consumed && !s_menu_open &&
+            now - press_start >= pdMS_TO_TICKS(700)) {
+            if (mute_pending) {
+                uac_mic_set_mute(!uac_mic_is_muted());
+                mute_pending = false;
+            }
+            s_menu_open = true;
+            s_menu_timeout = now + pdMS_TO_TICKS(8000);
+            press_consumed = true;
+        }
+
+        vTaskDelay(pdMS_TO_TICKS(10));
+    }
+}
+
 static void face_task(void *arg)
 {
     TickType_t next_idle = xTaskGetTickCount() + pdMS_TO_TICKS(2500);
     TickType_t blink_until = 0;
-    TickType_t press_start = 0;
-    bool was_pressed = false;
-    bool press_consumed = false;
-    uint16_t last_x = 0, last_y = 0;
+    TickType_t speech_start = 0;
+    TickType_t last_nod = 0;
+    bool was_speaking = false;
+    float speak_hold = 0;
     float t = 0;
     float level_smooth = 0;
     float prev_attention = 0;
@@ -432,41 +521,15 @@ static void face_task(void *arg)
     while (true) {
         TickType_t now = xTaskGetTickCount();
 
-        /* ---- タッチ: タップ=ミュート / 長押し=メニュー ---- */
-        esp_lcd_touch_read_data(s_touch);
-        uint16_t x, y;
-        uint8_t cnt = 0;
-        bool pressed = esp_lcd_touch_get_coordinates(s_touch, &x, &y, NULL, &cnt, 1) && cnt > 0;
-        if (pressed) {
-            last_x = x;
-            last_y = y;
-        }
-        if (pressed && !was_pressed) {
-            press_start = now;
-            press_consumed = false;
-        }
-        if (pressed && !press_consumed && !s_menu_open &&
-            now - press_start >= pdMS_TO_TICKS(700)) {
-            s_menu_open = true;  /* 長押しでメニュー */
-            s_menu_timeout = now + pdMS_TO_TICKS(8000);
-            press_consumed = true;
-        }
-        if (!pressed && was_pressed && !press_consumed) {
-            if (s_menu_open) {
-                menu_tap(last_x, last_y);
-            } else {
-                uac_mic_set_mute(!uac_mic_is_muted());
-            }
-        }
-        was_pressed = pressed;
-
         if (s_menu_open && now >= s_menu_timeout) {
             s_menu_open = false;
         }
 
         /* ---- アニメーション更新 ---- */
         t += FRAME_MS / 1000.0f;
-        s_breath = sinf(t * 2.0f * (float)M_PI / 3.6f) * 3.0f;
+        /* 顔全体の縦揺れ(呼吸)は描画ティアリングの原因になるので無し。
+         * 命の表現はまばたき・表情・視線・サーボに任せる。 */
+        s_breath = 0.0f;
 
         float raw = uac_mic_get_level();
         level_smooth = level_smooth * 0.75f + raw * 0.25f;
@@ -482,6 +545,33 @@ static void face_task(void *arg)
         }
         prev_attention = s_attention;
 
+        /* 声を検出している間 speak_hold を立てる。サーボ動作中(=トルクONで電気ノイズが乗る)は
+         * 判定しない。静止時はトルクが抜けて静かなので、その隙の発話はちゃんと拾える。 */
+        if (target_attention > 0.18f && !body_servo_active()) {
+            speak_hold = 0.6f;
+        } else if (speak_hold > 0) {
+            speak_hold -= FRAME_MS / 1000.0f;
+        }
+        bool speaking = speak_hold > 0;
+        s_speaking_dbg = speaking;
+        /* 話しかけられたら素早く傾聴顔に入り、ゆっくり解ける */
+        s_listen += ((speaking ? 1.0f : 0.0f) - s_listen) * (speaking ? 0.5f : 0.1f);
+        /* 聞いている間は視線を中央にロック=しっかり目を合わせる */
+        if (s_listen > 0.3f) {
+            s_gaze_target = 0;
+        }
+        if (speaking && !was_speaking) {
+            speech_start = now;  /* 話し始め */
+        }
+        was_speaking = speaking;
+        /* 頷きはサーボ(物理的な上下)が担当する。画面で顔全体を上下させると
+         * 描画が分割されてズレる(ティアリング)ので、画面側の上下は無し。 */
+        {
+            (void)speech_start;
+            (void)last_nod;
+            s_oy_extra = 0;
+        }
+
         s_gaze_x += (s_gaze_target - s_gaze_x) * 0.12f;
         if (now < blink_until) {
             s_eye_open += (0.0f - s_eye_open) * 0.55f;
@@ -494,8 +584,8 @@ static void face_task(void *arg)
             s_expr = EXPR_NORMAL;
         }
 
-        /* ---- アイドル行動の抽選 ---- */
-        if (!uac_mic_is_muted() && !s_menu_open && s_expr == EXPR_NORMAL && now >= next_idle) {
+        /* ---- アイドル行動の抽選（聞いている間はしない=目を合わせ続ける） ---- */
+        if (!uac_mic_is_muted() && !s_menu_open && s_listen < 0.3f && s_expr == EXPR_NORMAL && now >= next_idle) {
             uint32_t roll = esp_random() % 100;
             if (roll < 35) {
                 blink_until = now + pdMS_TO_TICKS(120);
@@ -526,10 +616,17 @@ static void face_task(void *arg)
         /* ---- 描画 ---- */
         draw_face();
 
-        /* 追従デバッグ表示: 左上の点 (灰=停止 青=顔なし 緑=顔発見) + ズレ方向バー */
+        /* ---- デバッグHUD（左上） ----
+         * 点1: 追従状態 (灰=停止 青=顔なし 緑=顔発見)
+         * 点2: 発話検出 (赤=声検出中)
+         * バー: マイクレベル (音が流れていれば伸びる) */
         int ts = tracker_get_state();
         uint16_t dot = (ts == 0) ? COL_GRAY : (ts == 1) ? col(0x4A, 0x90, 0xD8) : col(0x3A, 0xC0, 0x5A);
         fill_circle(12, 12, 6, dot);
+        fill_circle(28, 12, 5, s_speaking_dbg ? COL_MUTE : COL_BTN_OFF);
+        int lvl = (int)(fminf(uac_mic_get_level() * 6.0f, 1.0f) * 80.0f);
+        fill_rect(44, 8, 82, 8, COL_BTN_OFF);
+        fill_rect(44, 8, lvl, 8, col(0x3A, 0xC0, 0x5A));
         if (ts == 2) {
             int mark = 12 + (int)(tracker_get_dx() * 20.0f);
             fill_rect(12 - 20, 22, 40, 2, COL_GRAY);
@@ -539,7 +636,10 @@ static void face_task(void *arg)
         if (s_menu_open) {
             draw_menu();
         }
+        /* 転送→完了待ち→バッファ切替。転送中のバッファに描き込まないのでズレ(ティアリング)が出ない。
+         * 完了通知は100msタイムアウト付きなので、万一来なくてもフリーズしない。 */
         esp_lcd_panel_draw_bitmap(s_panel, 0, 0, W, H, s_fb);
+        xSemaphoreTake(s_trans_done, pdMS_TO_TICKS(100));
         s_fb_idx ^= 1;
         s_fb = s_fbs[s_fb_idx];
 
@@ -560,6 +660,10 @@ esp_err_t face_start(void)
     };
     esp_lcd_panel_io_handle_t io;
     ESP_RETURN_ON_ERROR(bsp_display_new(&disp_cfg, &s_panel, &io), TAG, "display init failed");
+    s_trans_done = xSemaphoreCreateBinary();
+    ESP_RETURN_ON_FALSE(s_trans_done, ESP_ERR_NO_MEM, TAG, "sem failed");
+    const esp_lcd_panel_io_callbacks_t cbs = { .on_color_trans_done = on_color_trans_done };
+    esp_lcd_panel_io_register_event_callbacks(io, &cbs, NULL);
     ESP_RETURN_ON_ERROR(esp_lcd_panel_disp_on_off(s_panel, true), TAG, "display on failed");
     ESP_RETURN_ON_ERROR(bsp_display_brightness_init(), TAG, "brightness init failed");
     ESP_RETURN_ON_ERROR(bsp_display_backlight_on(), TAG, "backlight on failed");
@@ -571,6 +675,9 @@ esp_err_t face_start(void)
 
     BaseType_t ok = xTaskCreate(face_task, "face", 8192, NULL, 5, NULL);
     ESP_RETURN_ON_FALSE(ok == pdPASS, ESP_FAIL, TAG, "face task failed");
+
+    ok = xTaskCreate(touch_task, "touch", 4096, NULL, 6, NULL);
+    ESP_RETURN_ON_FALSE(ok == pdPASS, ESP_FAIL, TAG, "touch task failed");
 
     ESP_LOGI(TAG, "face running");
     return ESP_OK;
