@@ -202,7 +202,7 @@ static void motion_dance(void)
 
 static void body_task(void *arg)
 {
-    TickType_t next_move = xTaskGetTickCount() + pdMS_TO_TICKS(2500);
+    TickType_t next_move = xTaskGetTickCount() + pdMS_TO_TICKS(7000);
     TickType_t nod_cooldown = 0;
     bool was_speaking = false;
     float speak_hold = 0;
@@ -300,7 +300,7 @@ static void body_task(void *arg)
             } else {
                 motion_stretch();
             }
-            next_move = xTaskGetTickCount() + pdMS_TO_TICKS(3000 + esp_random() % 5000);
+            next_move = xTaskGetTickCount() + pdMS_TO_TICKS(11000 + esp_random() % 13000);
         } else if (!speaking && now < next_move) {
             /* アイドル待機中はトルクを抜く: 保持時のハンチング(ガタガタ)と
              * 電気ノイズ(マイク誤検知)を止める。次の move_to で自動的に再投入。 */
